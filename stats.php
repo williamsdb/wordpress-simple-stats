@@ -20,14 +20,26 @@ error_reporting(E_ALL & ~E_NOTICE);
 set_time_limit(0);
 
 // Detect whether the script is running from the command line.
-$isCli = PHP_SAPI === 'cli' || PHP_SAPI === 'cli-server';
+$isCli = PHP_SAPI === 'cli';
 
 // Your WordPress site URL
-$site_url = $isCli ? ($argv[1] ?? $_REQUEST['site'] ?? '') : $_REQUEST['site'];
+$site_url = rtrim($isCli ? ($argv[1] ?? $_REQUEST['site'] ?? '') : ($_REQUEST['site'] ?? ''), '/');
 
 // Your WordPress username and password or application password
-$username = $isCli ? ($argv[2] ?? $_REQUEST['username'] ?? '') : $_REQUEST['username'];
-$password = $isCli ? ($argv[3] ?? $_REQUEST['password'] ?? '') : $_REQUEST['password'];
+$username = $isCli ? ($argv[2] ?? $_REQUEST['username'] ?? '') : ($_REQUEST['username'] ?? '');
+$password = $isCli ? ($argv[3] ?? $_REQUEST['password'] ?? '') : ($_REQUEST['password'] ?? '');
+
+function postsRequestFailed($message)
+{
+    if (PHP_SAPI === 'cli') {
+        fwrite(STDERR, $message . PHP_EOL);
+        exit(1);
+    }
+
+    http_response_code(502);
+    header('Content-Type: text/plain; charset=UTF-8');
+    exit($message . PHP_EOL);
+}
 
 // API endpoint to retrieve posts
 $api_url = $site_url . '/wp-json/wp/v2/';
@@ -59,6 +71,8 @@ while ($finished == 0) {
 
     // Set cURL option to return the response instead of outputting it directly
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
     // if this is the first time through get the total number of posts to be processed
     if ($page == 1) {
         // this function is called by curl for each header received
@@ -80,25 +94,41 @@ while ($finished == 0) {
 
     // Execute the cURL session and get the API response
     $response = curl_exec($ch);
-    if ($page == 1) {
-        $totalPages = $headers['x-wp-total'][0];
-        $cnt = $totalPages - 1;
+    if ($response === false) {
+        postsRequestFailed("Could not reach the WordPress posts API on page $page. " . curl_strerror(curl_errno($ch)) . '.');
     }
+
+    $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $posts = json_decode($response, true);
-
-    // Check for errors
-    $info = curl_getinfo($ch);
-    if ($info['http_code'] != '200') {
-        die("Error retrieving posts ");
-    }
-    if (curl_errno($ch)) {
-        die('Error: ' . curl_error($ch) . PHP_EOL);
-    } elseif (isset($posts['code'])) {
-        die($posts['message'] . PHP_EOL);
-    }
-
-    // Close cURL session
     unset($ch);
+
+    if ($status !== 200) {
+        $hint = match ($status) {
+            401, 403 => 'Check the WordPress username and Application Password, and confirm the site permits REST API access.',
+            301, 302, 307, 308 => 'Use the final site URL shown in your browser, including https if the site redirects there.',
+            404 => 'Check the site URL and confirm that /wp-json/wp/v2/posts is available.',
+            429 => 'The site is limiting requests. Wait before trying again.',
+            default => 'Check the WordPress server or hosting logs.',
+        };
+        postsRequestFailed("WordPress posts request failed on page $page (HTTP $status). $hint");
+    }
+
+    if (!is_array($posts) || !array_is_list($posts)) {
+        postsRequestFailed("Expected a JSON list of WordPress posts on page $page.");
+    }
+
+    if ($page == 1) {
+        $totalPosts = filter_var($headers['x-wp-total'][0] ?? null, FILTER_VALIDATE_INT, [
+            'options' => ['min_range' => 0],
+        ]);
+        if ($totalPosts === false) {
+            postsRequestFailed('The WordPress posts API did not return a valid X-WP-Total header.');
+        }
+    }
+
+    if (!$posts && $postCount < $totalPosts) {
+        postsRequestFailed("WordPress returned an empty page ($page) before all posts were retrieved.");
+    }
 
     // Process the API response (in JSON format)
     if ($response) {
@@ -214,7 +244,7 @@ while ($finished == 0) {
     }
 
     // check to see if we have processed all posts we want
-    if ($postCount > $cnt) {
+    if ($postCount >= $totalPosts) {
         $finished = 1;
     } else {
         $page++;
