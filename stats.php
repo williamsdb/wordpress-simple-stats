@@ -58,12 +58,28 @@ $dowYear = [];
 $tagsYear = [];
 $categoriesYear = [];
 $yearYear = 0;
-$lastYear = date('Y') - 1;
+$today = new DateTimeImmutable('today');
+$thisYear = (int) $today->format('Y');
+$lastYear = $thisYear - 1;
+$lastYearMonth = $today->setDate($lastYear, (int) $today->format('n'), 1);
+$lastYearCutoff = $lastYearMonth->setDate(
+    $lastYear,
+    (int) $lastYearMonth->format('n'),
+    min((int) $today->format('j'), (int) $lastYearMonth->format('t'))
+);
+$ytdCounts = [$thisYear => 0, $lastYear => 0];
+$ytdCutoffs = [$thisYear => $today->format('Y-m-d'), $lastYear => $lastYearCutoff->format('Y-m-d')];
+$ytdMonths = [$thisYear => [], $lastYear => []];
+$ytdCategories = [$thisYear => [], $lastYear => []];
+$activeWeeks = [];
+$currentYearWeeks = [];
+$calendarMonths = [];
 
 while ($finished == 0) {
 
     // Initialize cURL session
-    $ch = curl_init($api_url . 'posts?_embed&order=asc&per_page=10&offset=' . ($page - 1) * 10);
+    $offset = ($page - 1) * 10;
+    $ch = curl_init($api_url . 'posts?_embed&order=asc&per_page=10&offset=' . $offset);
 
     // Set cURL options for authentication
     curl_setopt($ch, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
@@ -92,13 +108,21 @@ while ($finished == 0) {
         );
     }
 
-    // Execute the cURL session and get the API response
-    $response = curl_exec($ch);
-    if ($response === false) {
-        postsRequestFailed("Could not reach the WordPress posts API on page $page. " . curl_strerror(curl_errno($ch)) . '.');
+    // Retry temporary server errors before processing any posts from this page.
+    for ($attempt = 1; $attempt <= 3; $attempt++) {
+        $headers = [];
+        $response = curl_exec($ch);
+        if ($response === false) {
+            postsRequestFailed("Could not reach the WordPress posts API on page $page. " . curl_strerror(curl_errno($ch)) . '.');
+        }
+
+        $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        if (!in_array($status, [500, 502, 503, 504], true) || $attempt === 3) {
+            break;
+        }
+        sleep($attempt);
     }
 
-    $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $posts = json_decode($response, true);
     unset($ch);
 
@@ -110,7 +134,8 @@ while ($finished == 0) {
             429 => 'The site is limiting requests. Wait before trying again.',
             default => 'Check the WordPress server or hosting logs.',
         };
-        postsRequestFailed("WordPress posts request failed on page $page (HTTP $status). $hint");
+        $retryDetail = $attempt > 1 ? " Offset $offset. Attempted $attempt times." : '';
+        postsRequestFailed("WordPress posts request failed on page $page (HTTP $status).$retryDetail $hint");
     }
 
     if (!is_array($posts) || !array_is_list($posts)) {
@@ -139,6 +164,20 @@ while ($finished == 0) {
 
             // Create a DateTime object from the string
             $date = new DateTime($dateString);
+            $postYear = (int) $date->format('Y');
+            $inYtd = isset($ytdCutoffs[$postYear]) && $date->format('Y-m-d') <= $ytdCutoffs[$postYear];
+            $month = (int) $date->format('n');
+            $calendarMonth = $date->format('Y-m');
+            $calendarMonths[$calendarMonth] = ($calendarMonths[$calendarMonth] ?? 0) + 1;
+            $week = $date->format('o-\WW');
+            $activeWeeks[$week] = true;
+            if ($inYtd) {
+                $ytdCounts[$postYear]++;
+                $ytdMonths[$postYear][$month] = ($ytdMonths[$postYear][$month] ?? 0) + 1;
+                if ($postYear === $thisYear) {
+                    $currentYearWeeks[$week] = true;
+                }
+            }
 
             // Extract the month name
             $monthName = $date->format('F'); // Full month name (e.g., January)
@@ -191,7 +230,8 @@ while ($finished == 0) {
             }
 
             // grab any categories and tags
-            $tax = $posts[$i]['_embedded']['wp:term'];
+            $tax = $posts[$i]['_embedded']['wp:term'] ?? [];
+            $postCategories = [];
             $j = 0;
             while ($j < count($tax)) {
 
@@ -201,6 +241,8 @@ while ($finished == 0) {
                 while ($k < count($tmp)) {
 
                     if ($posts[$i]['_embedded']['wp:term'][$j][$k]['taxonomy'] == 'category') {
+                        $term = $tmp[$k];
+                        $postCategories[$term['id'] ?? $term['name']] = $term['name'];
                         if (isset($categories[$posts[$i]['_embedded']['wp:term'][$j][$k]['name']])) {
                             $categories[$posts[$i]['_embedded']['wp:term'][$j][$k]['name']]++;
                         } else {
@@ -235,6 +277,12 @@ while ($finished == 0) {
                 $j++;
             }
 
+            if ($inYtd) {
+                foreach ($postCategories as $id => $name) {
+                    $count = $ytdCategories[$postYear][$id]['count'] ?? 0;
+                    $ytdCategories[$postYear][$id] = ['name' => $name, 'count' => $count + 1];
+                }
+            }
             $postCount++;
 
             $i++;
@@ -306,10 +354,59 @@ function yearMetric(array $counts, callable $select)
     }
 
     $count = $select($counts);
-    return [$count, array_search($count, $counts)];
+    return [$count, 'in ' . array_search($count, $counts)];
+}
+
+$ytdDifference = $ytdCounts[$thisYear] - $ytdCounts[$lastYear];
+$ytdChange = $ytdDifference > 0 ? '+' . number_format($ytdDifference) : number_format($ytdDifference);
+$ytdPercent = $ytdCounts[$lastYear]
+    ? sprintf('%+.1f%%', 100 * $ytdDifference / $ytdCounts[$lastYear])
+    : null;
+
+$cumulative = [[$thisYear => 0, $lastYear => 0]];
+for ($month = 1; $month <= (int) $today->format('n'); $month++) {
+    foreach ([$thisYear, $lastYear] as $year) {
+        $cumulative[$month][$year] = $cumulative[$month - 1][$year] + ($ytdMonths[$year][$month] ?? 0);
+    }
+}
+
+$longestStreak = $streak = 0;
+$nextWeek = null;
+ksort($activeWeeks);
+foreach (array_keys($activeWeeks) as $week) {
+    $streak = $week === $nextWeek ? $streak + 1 : 1;
+    $longestStreak = max($longestStreak, $streak);
+    $nextWeek = (new DateTimeImmutable($week))->modify('+1 week')->format('o-\WW');
+}
+
+$recordMonth = busiestPeriod($calendarMonths);
+$categoryGains = [];
+if ($ytdCounts[$lastYear] && $ytdCounts[$thisYear]) {
+    foreach ($ytdCategories[$thisYear] as $id => $category) {
+        $currentShare = 100 * $category['count'] / $ytdCounts[$thisYear];
+        $previousShare = 100 * ($ytdCategories[$lastYear][$id]['count'] ?? 0) / $ytdCounts[$lastYear];
+        $gain = $currentShare - $previousShare;
+        if (round($gain, 1) > 0) {
+            $categoryGains[] = [$category['name'], $currentShare, $previousShare, $gain];
+        }
+    }
+    usort($categoryGains, fn ($a, $b) => $b[3] <=> $a[3]);
+    $categoryGains = array_slice($categoryGains, 0, 5);
 }
 
 $sections = [
+    [
+        'id' => 'year-to-date',
+        'title' => 'Year to date',
+        'metrics' => [
+            ["Posts in $thisYear", $ytdCounts[$thisYear], '1 Jan – ' . $today->format('j M')],
+            ["Posts in $lastYear", $ytdCounts[$lastYear], '1 Jan – ' . $lastYearCutoff->format('j M')],
+            ['Change in posts', $ytdChange, $ytdPercent],
+            ['Weeks with a post', count($currentYearWeeks), 'Weeks start on Monday'],
+        ],
+        'charts' => [],
+        'rankings' => [],
+    ],
     [
         'id' => 'latest-year',
         'title' => (string) $lastYear,
@@ -330,6 +427,9 @@ $sections = [
             ['Fewest posts in a year', ...yearMetric($postsByYear, 'min')],
             ['Busiest month', busiestPeriod($months)],
             ['Busiest weekday', busiestPeriod($dow)],
+            ['Longest publishing streak', $longestStreak, 'Consecutive weeks with a post'],
+            ['Busiest month on record', $calendarMonths ? (new DateTimeImmutable($recordMonth . '-01'))->format('M Y') : '—',
+                $calendarMonths ? number_format($calendarMonths[$recordMonth]) . ' posts' : null],
         ],
         'charts' => ['Posts by year' => $postsByYear, 'Posts by month' => $months, 'Posts by weekday' => $dow],
         'rankings' => ['Tags' => $top5Tags, 'Categories' => $top5Categories],
@@ -416,6 +516,23 @@ ob_start();
         th { color: var(--muted); font-size: .875rem; }
         td:first-child { padding-right: 1rem; overflow-wrap: anywhere; }
         tbody tr:last-child td { border-bottom: 0; }
+        .pace-chart { display: block; width: 100%; max-height: 22rem; }
+        .pace-chart text { fill: var(--muted); font-size: 15px; }
+        .pace-chart line { stroke: var(--line); }
+        .pace-chart polyline { fill: none; stroke-width: 3; stroke-linejoin: round; }
+        .pace-current { stroke: var(--accent); }
+        .pace-previous { stroke: #65478d; stroke-dasharray: 7 5; }
+        .pace-legend { display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: .5rem; }
+        .pace-legend span::before {
+            content: "";
+            display: inline-block;
+            width: 1.4rem;
+            margin-right: .4rem;
+            vertical-align: middle;
+            border-top: 3px solid var(--accent);
+        }
+        .pace-legend span + span::before { border-top: 3px dashed #65478d; }
+        summary { color: var(--accent); cursor: pointer; margin-top: .75rem; }
         footer { padding: 2rem 0; font-size: .875rem; }
         @media (max-width: 36rem) {
             .hero { grid-template-columns: 1fr; }
@@ -453,12 +570,90 @@ ob_start();
                         <dd>
                             <?= reportEscape(is_int($metric[1]) ? number_format($metric[1]) : $metric[1]) ?>
                             <?php if (isset($metric[2])): ?>
-                                <small>in <?= reportEscape($metric[2]) ?></small>
+                                <small><?= reportEscape($metric[2]) ?></small>
                             <?php endif; ?>
                         </dd>
                     </div>
                 <?php endforeach; ?>
             </dl>
+
+            <?php if ($section['id'] === 'year-to-date'): ?>
+                <div class="panels">
+                    <div class="panel wide">
+                        <h3>Cumulative posts</h3>
+                        <?php if (array_sum($ytdCounts)): ?>
+                            <?php
+                            $gridStep = (int) ceil(max($ytdCounts) / 4);
+                            $monthCount = count($cumulative) - 1;
+                            $lines = [$thisYear => [], $lastYear => []];
+                            $monthLabels = [];
+                            foreach ($cumulative as $month => $totals) {
+                                foreach ($totals as $year => $count) {
+                                    $x = 58 + 640 * $month / $monthCount;
+                                    $y = 206 - 192 * $count / ($gridStep * 4);
+                                    $lines[$year][] = round($x, 2) . ',' . round($y, 2);
+                                }
+                                $monthLabels[$month] = $month
+                                    ? $today->setDate($thisYear, $month, 1)->format('M')
+                                    : 'Start';
+                            }
+                            ?>
+                            <p class="pace-legend"><span><?= $thisYear ?></span><span><?= $lastYear ?></span></p>
+                            <svg class="pace-chart" viewBox="0 0 730 240" aria-hidden="true">
+                                <?php for ($tick = 0; $tick <= 4; $tick++): ?>
+                                    <?php $y = 206 - 48 * $tick; ?>
+                                    <line x1="58" x2="698" y1="<?= $y ?>" y2="<?= $y ?>"/>
+                                    <text x="50" y="<?= $y + 5 ?>" text-anchor="end"><?= number_format($gridStep * $tick) ?></text>
+                                <?php endfor; ?>
+                                <?php foreach ($monthLabels as $month => $label): ?>
+                                    <text x="<?= round(58 + 640 * $month / $monthCount, 2) ?>" y="229" text-anchor="middle"><?= $label ?></text>
+                                <?php endforeach; ?>
+                                <polyline class="pace-previous" points="<?= implode(' ', $lines[$lastYear]) ?>"/>
+                                <polyline class="pace-current" points="<?= implode(' ', $lines[$thisYear]) ?>"/>
+                            </svg>
+                            <details>
+                                <summary>View cumulative totals by month</summary>
+                                <table>
+                                    <thead><tr><th scope="col">Month</th><th scope="col" class="count"><?= $thisYear ?></th><th scope="col" class="count"><?= $lastYear ?></th></tr></thead>
+                                    <tbody>
+                                        <?php for ($month = 1; $month <= $monthCount; $month++): ?>
+                                            <tr>
+                                                <th scope="row"><?= $monthLabels[$month] ?></th>
+                                                <td class="count"><?= number_format($cumulative[$month][$thisYear]) ?></td>
+                                                <td class="count"><?= number_format($cumulative[$month][$lastYear]) ?></td>
+                                            </tr>
+                                        <?php endfor; ?>
+                                    </tbody>
+                                </table>
+                            </details>
+                        <?php else: ?>
+                            <p class="empty">No posts in either period.</p>
+                        <?php endif; ?>
+                    </div>
+                    <div class="panel wide">
+                        <h3>Categories gaining share</h3>
+                        <?php if ($categoryGains): ?>
+                            <table>
+                                <thead><tr><th scope="col">Category</th><th scope="col" class="count"><?= $thisYear ?></th><th scope="col" class="count"><?= $lastYear ?></th><th scope="col" class="count">Change (pp)</th></tr></thead>
+                                <tbody>
+                                    <?php foreach ($categoryGains as [$name, $current, $previous, $gain]): ?>
+                                        <tr>
+                                            <td><?= reportEscape($name) ?></td>
+                                            <td class="count"><?= number_format($current, 1) ?>%</td>
+                                            <td class="count"><?= number_format($previous, 1) ?>%</td>
+                                            <td class="count">+<?= number_format($gain, 1) ?></td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        <?php elseif (!$ytdCounts[$thisYear] || !$ytdCounts[$lastYear]): ?>
+                            <p class="empty">Category shares need posts in both periods.</p>
+                        <?php else: ?>
+                            <p class="empty">No category gained share over the same period last year.</p>
+                        <?php endif; ?>
+                    </div>
+                </div>
+            <?php endif; ?>
 
             <div class="panels">
                 <?php foreach ($section['charts'] as $title => $counts): ?>
